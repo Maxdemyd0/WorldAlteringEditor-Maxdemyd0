@@ -47,6 +47,8 @@ public class MegamapWindow : EditorWindow
             Width = (int)(Height * ratio);
         }
 
+        cursorActionTarget.MinimapTextureChanged += (s, e) => MegamapTexture = cursorActionTarget.MinimapTexture;
+
         ClientRectangleUpdated += MegamapWindow_ClientRectangleUpdated;
         EnabledChanged += MegamapWindow_EnabledChanged;
         MegamapWindow_EnabledChanged(this, EventArgs.Empty);

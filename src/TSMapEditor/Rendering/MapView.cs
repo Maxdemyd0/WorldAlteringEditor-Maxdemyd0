@@ -35,6 +35,7 @@ public interface IMapView
     LightingPreviewMode LightingPreviewState { get; }
     Camera Camera { get; }
     Texture2D MinimapTexture { get; }
+    event EventHandler MinimapTextureChanged;
     HashSet<object> MinimapUsers { get; }
 }
 
@@ -160,7 +161,17 @@ public class MapView : IMapView, IMapScreenCropper
     public LightingPreviewMode LightingPreviewState => EditorState.IsLighting ? EditorState.LightingPreviewState : LightingPreviewMode.NoLighting;
     public Randomizer Randomizer => EditorState.Randomizer;
 
-    public Texture2D MinimapTexture => minimapRenderTarget;
+    /// <summary>
+    /// The texture used for the minimap.
+    /// The full-map minimap render target only exists while the minimap is in use,
+    /// until then the composite render target stands in for it (it has the same size).
+    /// </summary>
+    public Texture2D MinimapTexture => (Texture2D)minimapRenderTarget ?? compositeRenderTarget;
+
+    /// <summary>
+    /// Raised when <see cref="MinimapTexture"/> starts to refer to a different texture.
+    /// </summary>
+    public event EventHandler MinimapTextureChanged;
 
     /// <summary>
     /// Tracks users of the minimap.
@@ -176,10 +187,9 @@ public class MapView : IMapView, IMapScreenCropper
 
     private RenderTarget2D mapRenderTarget;                      // Render target for terrain
     private RenderTarget2D transparencyRenderTarget;             // Render target for map UI elements (celltags etc.) that are only refreshed if something in the map changes (due to performance reasons)
-    private RenderTarget2D transparencyPerFrameRenderTarget;     // Render target for map UI elements that are redrawn each frame
-    private RenderTarget2D compositeRenderTarget;                // Render target where all the above is combined
+    private RenderTarget2D compositeRenderTarget;                // Render target where all the above and per-frame map UI elements are combined
+    private RenderTarget2D minimapRenderTarget;                  // For minimap rendering, only allocated while the minimap is in use
     private RenderTarget2D alphaRenderTarget;                    // Render target for alpha map
-    private RenderTarget2D minimapRenderTarget;                  // For minimap and megamap rendering
 
     private Effect palettedTerrainDrawEffect;                    // Effect for rendering terrain
     private Effect palettedColorDrawEffect;                      // Effect for rendering textures, both paletted and RGBA, with or without remap
@@ -193,6 +203,10 @@ public class MapView : IMapView, IMapScreenCropper
     private bool cameraMoved;
     private bool minimapNeedsRefresh;
     private bool renderingWholeMapForScreenCrop;
+
+    // Per-frame map UI elements (map border, range indicators) are drawn directly on the composite render target.
+    private bool drawPerFrameElements;
+    private TechnoBase perFrameTechnoUnderCursor;
 
     private readonly object screenCropRequestLock = new object();
     private ScreenCropRequest screenCropRequest;
@@ -640,10 +654,10 @@ public class MapView : IMapView, IMapScreenCropper
     {
         mapRenderTarget?.Dispose();
         transparencyRenderTarget?.Dispose();
-        transparencyPerFrameRenderTarget?.Dispose();
         compositeRenderTarget?.Dispose();
-        alphaRenderTarget?.Dispose();
         minimapRenderTarget?.Dispose();
+        minimapRenderTarget = null;
+        alphaRenderTarget?.Dispose();
     }
 
     public void RefreshRenderTargets()
@@ -652,10 +666,8 @@ public class MapView : IMapView, IMapScreenCropper
 
         mapRenderTarget = CreateFullMapRenderTarget(SurfaceFormat.Color, DepthFormat.Depth24Stencil8);
         transparencyRenderTarget = CreateFullMapRenderTarget(SurfaceFormat.Color);
-        transparencyPerFrameRenderTarget = CreateFullMapRenderTarget(SurfaceFormat.Color);
-        compositeRenderTarget = CreateFullMapRenderTarget(SurfaceFormat.Color, DepthFormat.Depth24);
+        compositeRenderTarget = CreateFullMapRenderTarget(SurfaceFormat.Color);
         alphaRenderTarget = CreateAlphaLightRenderTarget();
-        minimapRenderTarget = CreateFullMapRenderTarget(SurfaceFormat.Color);
 
         bool useAlphaChannel = alphaRenderTarget.Format == SurfaceFormat.Alpha8;
         alphaImageToAlphaMapEffect.Parameters["UseAlphaChannel"].SetValue(useAlphaChannel);
@@ -2096,6 +2108,8 @@ public class MapView : IMapView, IMapScreenCropper
 
         try
         {
+            UpdateMinimapRenderTarget();
+
             if (mapInvalidated || cameraMoved)
             {
                 DrawVisibleMapPortion();
@@ -2150,14 +2164,9 @@ public class MapView : IMapView, IMapScreenCropper
 
     private void DrawPerFrameTransparentElements(TechnoBase technoUnderCursor)
     {
-        Renderer.PushRenderTarget(transparencyPerFrameRenderTarget);
-
-        GraphicsDevice.Clear(Color.Transparent);
-
-        DrawMapBorder();
-        DrawTechnoRangeIndicators(technoUnderCursor);
-
-        Renderer.PopRenderTarget();
+        // These are drawn on the composite render target in DrawWorld.
+        drawPerFrameElements = true;
+        perFrameTechnoUnderCursor = technoUnderCursor;
     }
 
     /// <summary>
@@ -2165,7 +2174,7 @@ public class MapView : IMapView, IMapScreenCropper
     /// </summary>
     public void DrawOnMinimap()
     {
-        if (MinimapUsers.Count > 0)
+        if (minimapRenderTarget != null && MinimapUsers.Count > 0)
         {
             Renderer.PushRenderTarget(minimapRenderTarget);
 
@@ -2188,6 +2197,40 @@ public class MapView : IMapView, IMapScreenCropper
         }
 
         minimapNeedsRefresh = false;
+    }
+
+    /// <summary>
+    /// Allocates the minimap render target when the minimap is opened
+    /// and releases it when nothing needs the minimap anymore.
+    /// </summary>
+    private void UpdateMinimapRenderTarget()
+    {
+        bool minimapNeeded = false;
+
+        foreach (var minimapUser in MinimapUsers)
+        {
+            // We are a user ourselves while generating the megamap, which does not need the persistent minimap
+            if (!ReferenceEquals(minimapUser, this))
+            {
+                minimapNeeded = true;
+                break;
+            }
+        }
+
+        if (minimapNeeded && minimapRenderTarget == null)
+        {
+            minimapRenderTarget = CreateFullMapRenderTarget(SurfaceFormat.Color);
+
+            // The new target has no contents yet, re-render the whole map to it
+            InvalidateMapForMinimap();
+            MinimapTextureChanged?.Invoke(this, EventArgs.Empty);
+        }
+        else if (!minimapNeeded && minimapRenderTarget != null)
+        {
+            minimapRenderTarget.Dispose();
+            minimapRenderTarget = null;
+            MinimapTextureChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void CalculateMapRenderRectangles()
@@ -2240,9 +2283,9 @@ public class MapView : IMapView, IMapScreenCropper
         Rectangle sourceRectangle = new Rectangle(0, 0, mapRenderTarget.Width, mapRenderTarget.Height);
         Rectangle destinationRectangle = sourceRectangle;
 
-        Renderer.PushRenderTarget(compositeRenderTarget, new SpriteBatchSettings(SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.PointClamp, depthRenderStencilState, null, null));
+        Renderer.PushRenderTarget(compositeRenderTarget, new SpriteBatchSettings(SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.PointClamp, null, null, null));
 
-        GraphicsDevice.Clear(ClearOptions.Target | ClearOptions.DepthBuffer, Color.Black, 0f, 0);
+        GraphicsDevice.Clear(Color.Black);
 
         // Rendering alpha images is a relatively expensive operation. Only do it if necessary.
         if (IsRenderFlagEnabled(RenderObjectFlags.AlphaLights) && alphaImagesToRender.Count > 0)
@@ -2303,10 +2346,14 @@ public class MapView : IMapView, IMapScreenCropper
             destinationRectangle,
             Color.White);
 
-        Renderer.DrawTexture(transparencyPerFrameRenderTarget,
-            sourceRectangle,
-            destinationRectangle,
-            Color.White);
+        if (drawPerFrameElements)
+        {
+            // Same settings that the former per-frame render target was drawn with
+            Renderer.PushSettings(new SpriteBatchSettings(SpriteSortMode.Deferred, BlendState.AlphaBlend, null, null, null, null));
+            DrawMapBorder();
+            DrawTechnoRangeIndicators(perFrameTechnoUnderCursor);
+            Renderer.PopSettings();
+        }
 
         Renderer.PopRenderTarget();
 
@@ -2362,7 +2409,7 @@ public class MapView : IMapView, IMapScreenCropper
 
         Renderer.BeginDraw();
         Renderer.PushRenderTarget(texture);
-        Renderer.DrawTexture(MinimapTexture, sourceRectangle, new Rectangle(0, 0, texture.Width, texture.Height), Color.White);
+        Renderer.DrawTexture(compositeRenderTarget, sourceRectangle, new Rectangle(0, 0, texture.Width, texture.Height), Color.White);
         Renderer.PopRenderTarget();
         Renderer.EndDraw();
 
@@ -2405,10 +2452,9 @@ public class MapView : IMapView, IMapScreenCropper
 
         Renderer.BeginDraw();
 
-        // Clear out existing map UI
-        Renderer.PushRenderTarget(transparencyPerFrameRenderTarget);
-        GraphicsDevice.Clear(Color.Transparent);
-        Renderer.PopRenderTarget();
+        // Leave out per-frame map UI
+        drawPerFrameElements = false;
+        perFrameTechnoUnderCursor = null;
 
         // Emphasize cells with resources if that was requested
         if (megamapRenderOptions.HasFlag(MegamapRenderOptions.EmphasizeResources))

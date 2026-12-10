@@ -107,6 +107,12 @@ public class MapUI : XNAControl, ICursorActionTarget, IMutationTarget, IMapScree
         set => EditorState.CopiedMapData = value;
     }
     public Texture2D MinimapTexture => mapView.MinimapTexture;
+
+    public event EventHandler MinimapTextureChanged
+    {
+        add => mapView.MinimapTextureChanged += value;
+        remove => mapView.MinimapTextureChanged -= value;
+    }
     public HashSet<object> MinimapUsers => mapView.MinimapUsers;
 
     public bool TryRequestScreenCrop(Rectangle cellRectangle, CancellationToken cancellationToken, out Task<byte[]> screenCropTask)
